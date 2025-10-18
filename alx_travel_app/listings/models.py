@@ -61,3 +61,28 @@ class Review(models.Model):
 
     def __str__(self):
         return f"Review for {self.listing} by {self.user}"
+
+
+class Payment(models.Model):
+    """Model to store Chapa payment transaction details."""
+    STATUS_CHOICES = [
+        ("Pending", "Pending"),
+        ("Completed", "Completed"),
+        ("Failed", "Failed"),
+    ]
+
+    payment_id = models.UUIDField(primary_key=True, default=uuid.uuid4, editable=False)
+    booking = models.OneToOneField(Booking, on_delete=models.CASCADE, related_name='payment')
+    amount = models.DecimalField(max_digits=10, decimal_places=2)
+    transaction_id = models.CharField(max_length=255, blank=True, null=True)
+    status = models.CharField(max_length=20, choices=STATUS_CHOICES, default="Pending")
+    created_at = models.DateTimeField(auto_now_add=True)
+    updated_at = models.DateTimeField(auto_now=True)
+
+    class Meta:
+        indexes = [
+            models.Index(fields=['transaction_id']),
+        ]
+
+    def __str__(self):
+        return f"Payment for {self.booking.booking_id} - {self.status}"

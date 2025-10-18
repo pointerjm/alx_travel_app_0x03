@@ -1,9 +1,12 @@
 # file: listings/views.py
 
 from rest_framework import viewsets, status
-from rest_framework.permissions import IsAuthenticated, IsAdminUser
+from rest_framework.permissions import IsAuthenticated
 from rest_framework.response import Response
-from .models import Listing, Booking
+from rest_framework.views import APIView
+from django.conf import settings
+import requests
+from .models import Listing, Booking, Payment
 from .serializers import ListingSerializer, BookingSerializer
 
 
@@ -77,8 +80,7 @@ class BookingViewSet(viewsets.ModelViewSet):
         listing = serializer.validated_data['listing']
         start_date = serializer.validated_data['start_date']
         end_date = serializer.validated_data['end_date']
-        
-        # Calculate total_price based on nights
+
         nights = (end_date - start_date).days
         if nights <= 0:
             return Response(
@@ -86,7 +88,7 @@ class BookingViewSet(viewsets.ModelViewSet):
                 status=status.HTTP_400_BAD_REQUEST
             )
         total_price = nights * listing.price_per_night
-        
+
         serializer.save(user=self.request.user, total_price=total_price)
 
     def perform_update(self, serializer):
@@ -98,8 +100,7 @@ class BookingViewSet(viewsets.ModelViewSet):
             listing = serializer.validated_data.get('listing', booking.listing)
             start_date = serializer.validated_data.get('start_date', booking.start_date)
             end_date = serializer.validated_data.get('end_date', booking.end_date)
-            
-            # Recalculate total_price if dates or listing change
+
             nights = (end_date - start_date).days
             if nights <= 0:
                 return Response(
@@ -107,7 +108,7 @@ class BookingViewSet(viewsets.ModelViewSet):
                     status=status.HTTP_400_BAD_REQUEST
                 )
             total_price = nights * listing.price_per_night
-            
+
             serializer.save(total_price=total_price)
         else:
             return Response(
@@ -126,3 +127,93 @@ class BookingViewSet(viewsets.ModelViewSet):
                 {"detail": "You do not have permission to delete this booking."},
                 status=status.HTTP_403_FORBIDDEN
             )
+
+
+class InitiatePaymentView(APIView):
+    """Initiate payment via Chapa API."""
+    permission_classes = [IsAuthenticated]
+
+    def post(self, request, booking_id):
+        try:
+            booking = Booking.objects.get(booking_id=booking_id, user=request.user)
+        except Booking.DoesNotExist:
+            return Response({"detail": "Booking not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        payload = {
+            "amount": str(booking.total_price),
+            "currency": "ETB",
+            "email": request.user.email,
+            "first_name": request.user.username,
+            "tx_ref": f"tx-{booking.booking_id}",
+            "callback_url": "http://localhost:8000/api/payments/verify/",  # Change for production
+        }
+
+        headers = {
+            "Authorization": f"Bearer {settings.CHAPA_SECRET_KEY}",
+            "Content-Type": "application/json",
+        }
+
+        response = requests.post(
+            f"{settings.CHAPA_BASE_URL}/transaction/initialize",
+            json=payload,
+            headers=headers,
+            timeout=10,
+        )
+
+        data = response.json()
+
+        if response.status_code == 200 and data.get("status") == "success":
+            payment, created = Payment.objects.get_or_create(
+                booking=booking,
+                defaults={
+                    "amount": booking.total_price,
+                    "transaction_id": data["data"]["tx_ref"],
+                    "status": "Pending",
+                }
+            )
+            payment.transaction_id = data["data"]["tx_ref"]
+            payment.save()
+
+            return Response({
+                "payment_url": data["data"]["checkout_url"],
+                "transaction_id": payment.transaction_id,
+                "status": "Pending"
+            }, status=status.HTTP_200_OK)
+        else:
+            return Response({"error": "Failed to initialize payment", "details": data}, status=status.HTTP_400_BAD_REQUEST)
+
+
+class VerifyPaymentView(APIView):
+    """Verify payment status via Chapa API."""
+    permission_classes = [IsAuthenticated]
+
+    def get(self, request, transaction_id):
+        headers = {
+            "Authorization": f"Bearer {settings.CHAPA_SECRET_KEY}",
+        }
+
+        response = requests.get(
+            f"{settings.CHAPA_BASE_URL}/transaction/verify/{transaction_id}",
+            headers=headers,
+            timeout=10,
+        )
+
+        data = response.json()
+
+        try:
+            payment = Payment.objects.get(transaction_id=transaction_id)
+        except Payment.DoesNotExist:
+            return Response({"detail": "Payment not found."}, status=status.HTTP_404_NOT_FOUND)
+
+        if data.get("status") == "success" and data["data"]["status"] == "success":
+            payment.status = "Completed"
+        else:
+            payment.status = "Failed"
+
+        payment.save()
+
+        return Response({
+            "booking_id": payment.booking.booking_id,
+            "transaction_id": transaction_id,
+            "status": payment.status,
+        }, status=status.HTTP_200_OK)
