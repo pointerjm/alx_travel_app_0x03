@@ -8,6 +8,7 @@ from django.conf import settings
 import requests
 from .models import Listing, Booking, Payment
 from .serializers import ListingSerializer, BookingSerializer
+from .tasks import send_booking_confirmation_email  # ✅ Celery email task import
 
 
 class ListingViewSet(viewsets.ModelViewSet):
@@ -19,23 +20,17 @@ class ListingViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        """
-        Return listings, filtered by owner for non-admin users.
-        """
+        """Return listings, filtered by owner for non-admin users."""
         if self.request.user.is_staff:
             return Listing.objects.all()
         return Listing.objects.filter(owner=self.request.user)
 
     def perform_create(self, serializer):
-        """
-        Automatically set the owner to the authenticated user.
-        """
+        """Automatically set the owner to the authenticated user."""
         serializer.save(owner=self.request.user)
 
     def perform_update(self, serializer):
-        """
-        Ensure only the owner or admin can update a listing.
-        """
+        """Ensure only the owner or admin can update a listing."""
         if self.request.user.is_staff or self.get_object().owner == self.request.user:
             serializer.save()
         else:
@@ -45,9 +40,7 @@ class ListingViewSet(viewsets.ModelViewSet):
             )
 
     def perform_destroy(self, instance):
-        """
-        Ensure only the owner or admin can delete a listing.
-        """
+        """Ensure only the owner or admin can delete a listing."""
         if self.request.user.is_staff or instance.owner == self.request.user:
             instance.delete()
         else:
@@ -66,16 +59,15 @@ class BookingViewSet(viewsets.ModelViewSet):
     permission_classes = [IsAuthenticated]
 
     def get_queryset(self):
-        """
-        Return bookings, filtered by user for non-admin users.
-        """
+        """Return bookings, filtered by user for non-admin users."""
         if self.request.user.is_staff:
             return Booking.objects.all()
         return Booking.objects.filter(user=self.request.user)
 
     def perform_create(self, serializer):
         """
-        Automatically set the user to the authenticated user and calculate total_price.
+        Automatically set the user to the authenticated user,
+        calculate total_price, and send confirmation email asynchronously.
         """
         listing = serializer.validated_data['listing']
         start_date = serializer.validated_data['start_date']
@@ -87,14 +79,21 @@ class BookingViewSet(viewsets.ModelViewSet):
                 {"detail": "End date must be after start date."},
                 status=status.HTTP_400_BAD_REQUEST
             )
-        total_price = nights * listing.price_per_night
 
-        serializer.save(user=self.request.user, total_price=total_price)
+        total_price = nights * listing.price_per_night
+        booking = serializer.save(user=self.request.user, total_price=total_price)
+
+        # ✅ Trigger Celery background task for sending booking confirmation email
+        send_booking_confirmation_email.delay(
+            user_email=self.request.user.email,
+            listing_name=listing.title,
+            start_date=str(start_date),
+            end_date=str(end_date),
+            total_price=total_price,
+        )
 
     def perform_update(self, serializer):
-        """
-        Ensure only the user who made the booking or admin can update it.
-        """
+        """Ensure only the user who made the booking or admin can update it."""
         booking = self.get_object()
         if self.request.user.is_staff or booking.user == self.request.user:
             listing = serializer.validated_data.get('listing', booking.listing)
@@ -107,8 +106,8 @@ class BookingViewSet(viewsets.ModelViewSet):
                     {"detail": "End date must be after start date."},
                     status=status.HTTP_400_BAD_REQUEST
                 )
-            total_price = nights * listing.price_per_night
 
+            total_price = nights * listing.price_per_night
             serializer.save(total_price=total_price)
         else:
             return Response(
@@ -117,9 +116,7 @@ class BookingViewSet(viewsets.ModelViewSet):
             )
 
     def perform_destroy(self, instance):
-        """
-        Ensure only the user who made the booking or admin can delete it.
-        """
+        """Ensure only the user who made the booking or admin can delete it."""
         if self.request.user.is_staff or instance.user == self.request.user:
             instance.delete()
         else:
@@ -145,7 +142,7 @@ class InitiatePaymentView(APIView):
             "email": request.user.email,
             "first_name": request.user.username,
             "tx_ref": f"tx-{booking.booking_id}",
-            "callback_url": "http://localhost:8000/api/payments/verify/",  # Change for production
+            "callback_url": "http://localhost:8000/api/payments/verify/",
         }
 
         headers = {

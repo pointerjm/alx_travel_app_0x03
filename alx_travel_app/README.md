@@ -13,3 +13,17 @@ This project integrates **Chapa API** for handling payments securely.
 ```env
 CHAPA_SECRET_KEY=your_chapa_secret_key
 CHAPA_BASE_URL=https://api.chapa.co/v1
+
+
+# ALX Travel App 0x03
+
+## Objective
+This project demonstrates background task management using **Celery** with **RabbitMQ** in Django to send asynchronous booking confirmation emails.
+
+---
+
+## Setup Instructions
+
+### 1. Install Dependencies
+```bash
+pip install -r requirements.txt
